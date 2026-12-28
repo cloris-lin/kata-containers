@@ -1,0 +1,89 @@
+name: Verify agent tmpfs regression 14758
+on:
+  push:
+    branches: ['ci/verify-14758-98f4b3c']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'cloris-lin/kata-containers'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+    steps:
+      - name: Check out PR 14758 at 98f4b3c
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: 98f4b3ce0192025dc3f7c652f6656570f956d0ad
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify commit, sign-off, body and changed files
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "98f4b3ce0192025dc3f7c652f6656570f956d0ad"
+          test "$(git rev-parse HEAD^)" = "79291fbb25a1076ffce5e728df149dca70451249"
+          git diff --stat HEAD^ HEAD
+          git diff --check HEAD^ HEAD
+          test "$(git diff --name-only HEAD^ HEAD)" = src/agent/src/storage/ephemeral_handler.rs
+          python3 - <<'PY'
+          import subprocess
+          import re
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+          msg = git("log", "-1", "--format=%B")
+          lines = msg.splitlines()
+          author = git("log", "-1", "--format=%an <%ae>")
+          assert lines[-1] == "Signed-off-by: " + author
+          assert len([l for l in lines if l.strip() and not l.startswith("Signed-off-by:")]) > 1
+          assert any(l.strip() and not re.match(r"^([a-zA-Z-]+-[Bb]y|[Ff]ixes|Related|Closes):", l) for l in lines[1:])
+          assert re.match(r"^[^:\s]+:", lines[0]) and len(lines[0]) <= 75
+          assert all(len(l) <= 150 or l.startswith("Signed-off-by:") or not re.match(r"^[a-zA-Z]", l) for l in lines[1:])
+          print("Commit body, subject, line length, subsystem and sign-off verified")
+          PY
+      - name: Prepare the native Rust build
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libseccomp-dev libdevmapper-dev clang libclang-dev pkg-config libssl-dev libcap-dev libpci-dev protobuf-compiler cmake
+          rustup toolchain install 1.98 --profile minimal --component rustfmt --no-self-update
+          rustc -Vv
+          make -C src/agent src/version.rs
+      - name: Check the changed file with rustfmt
+        run: rustfmt --edition 2018 --check src/agent/src/storage/ephemeral_handler.rs
+      - name: Compile the actual kata-agent test binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p kata-agent --bin kata-agent --features seccomp,init-data --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/artifacts.jsonl"
+          python3 - <<'PY'
+          import json, os, pathlib
+          tmp = pathlib.Path(os.environ['RUNNER_TEMP'])
+          artifacts = [json.loads(s) for s in (tmp / 'artifacts.jsonl').read_text().splitlines()]
+          binaries = [r['executable'] for r in artifacts if r['reason']=='compiler-artifact' and r['target']['name']=='kata-agent' and r['profile']['test'] and r.get('executable')]
+          assert len(binaries) == 1, binaries
+          (tmp / "test-binary").write_text(binaries[0])
+          PY
+      - name: Run the mount option and page size tests
+        shell: bash
+        working-directory: src/agent
+        run: |
+          set -euo pipefail
+          bin=$(cat "$RUNNER_TEMP/test-binary")
+          for name in test_mount_options_without_fsgid test_get_pagesize_and_size_from_option; do
+            "$bin" --exact "storage::ephemeral_handler::tests::$name" --color never | tee "$RUNNER_TEMP/$name.log"
+            grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/$name.log"
+          done
+      - name: Run tmpfs rollback test as root in a private mount namespace
+        shell: bash
+        working-directory: src/agent
+        run: |
+          set -euo pipefail
+          bin=$(cat "$RUNNER_TEMP/test-binary")
+          sudo unshare --mount --propagation private -- "$bin" --exact storage::ephemeral_handler::tests::test_ephemeral_mount_rollback_on_invalid_fsgid --color never | tee "$RUNNER_TEMP/rollback.log"
+          grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/rollback.log"
+          printf 'All three ephemeral handler tests passed on %s. The rollback test ran as root.\n' "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
